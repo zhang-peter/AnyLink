@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="11 9 78 78">
+  <title>AnyLink</title>
+  <defs>
+    <linearGradient id="blue" x1="0" y1="0" x2=".68" y2="1">
+      <stop stop-color="#0EA3FF"/>
+      <stop offset=".55" stop-color="#2062F5"/>
+      <stop offset="1" stop-color="#303CD8"/>
+    </linearGradient>
+  </defs>
+  <path id="mark" fill="url(#blue)" d="
+    M14 73 41 22.6 Q43.5 18 48.7 18 H57
+    L37 55.5 52 53.5 30.5 78 H17 Q11.3 78 14 73 Z
+    M61 25 86 73 Q88.7 78 83 78 H69.5
+    L60.5 61 41 78 65 42.5 50 44.5 Z"/>
+</svg>

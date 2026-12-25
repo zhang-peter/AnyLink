@@ -1,20 +1,22 @@
+pub mod esp;
+pub mod esp_manifest;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use probe_rs::Permissions;
-use probe_rs::Session;
 use probe_rs::config::Registry;
 use probe_rs::flashing::{
     DownloadOptions, FileDownloadError, FlashLoader, FlashProgress, ImageLoader, ImageReader,
-    build_loader, erase_all,
+    ProgressEvent, build_loader, erase_all,
 };
 use probe_rs::probe::cmsisdap::CmsisDapFactory;
 use probe_rs::probe::list::Lister;
 use probe_rs::probe::stlink::StLinkFactory;
 use probe_rs::probe::{DebugProbeInfo, Probe};
+use probe_rs::{Architecture, Core, CoreStatus, CoreType, MemoryInterface, Permissions, Session};
 use serde::{Deserialize, Serialize};
 
 /// A stable identifier for a debug probe. USB enumeration order is not stable,
@@ -118,19 +120,25 @@ pub struct EraseRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlashOperation {
+    Connect,
     Fill,
     Erase,
     Program,
     Verify,
+    Finalize,
+    Reset,
 }
 
 impl FlashOperation {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Connect => "连接设备",
             Self::Fill => "准备 Flash 数据",
             Self::Erase => "擦除 Flash",
             Self::Program => "写入 Flash",
             Self::Verify => "校验 Flash",
+            Self::Finalize => "确认写入结果",
+            Self::Reset => "复位设备",
         }
     }
 }
@@ -154,6 +162,22 @@ pub struct FlashProgressUpdate {
 }
 
 impl FlashProgressUpdate {
+    pub fn waiting(operation: FlashOperation) -> Self {
+        Self {
+            operation,
+            current: 0,
+            total: None,
+        }
+    }
+
+    /// A missing total means the device only reports completion. Keep it
+    /// indeterminate and reserve 100% for the last acknowledged unit.
+    pub fn display_percent(&self) -> Option<u8> {
+        self.total
+            .filter(|&total| total > 0)
+            .map(|total| (u128::from(self.current.min(total)) * 100 / u128::from(total)) as u8)
+    }
+
     pub fn percent(&self) -> f32 {
         match self.total {
             Some(total) if total > 0 => {
@@ -170,11 +194,90 @@ pub enum FlashEvent {
     Progress(FlashProgressUpdate),
 }
 
+// probe-rs announces the sizes for all flash algorithms up front. A particular
+// operation can occur more than once, and a chip erase may have no known size.
+#[derive(Default)]
+struct ProbeProgress {
+    planned: Vec<FlashProgressUpdate>,
+    active: Option<FlashProgressUpdate>,
+}
+
+impl ProbeProgress {
+    fn take_step(&mut self, operation: FlashOperation) -> FlashProgressUpdate {
+        self.active
+            .take()
+            .filter(|step| step.operation == operation)
+            .or_else(|| {
+                let index = self
+                    .planned
+                    .iter()
+                    .position(|step| step.operation == operation)?;
+                Some(self.planned.remove(index))
+            })
+            .unwrap_or_else(|| FlashProgressUpdate::waiting(operation))
+    }
+
+    fn event(&mut self, event: ProgressEvent, dry_run: bool) -> Option<FlashEvent> {
+        let update = match event {
+            ProgressEvent::FlashLayoutReady { flash_layout } => {
+                let sectors: usize = flash_layout
+                    .iter()
+                    .map(|layout| layout.sectors().len())
+                    .sum();
+                let pages: usize = flash_layout.iter().map(|layout| layout.pages().len()).sum();
+                return Some(FlashEvent::Log(format!(
+                    "固件布局已就绪：{sectors} 个扇区，{pages} 个页"
+                )));
+            }
+            ProgressEvent::AddProgressBar { operation, total } => {
+                self.planned.push(FlashProgressUpdate {
+                    operation: operation.into(),
+                    current: 0,
+                    total,
+                });
+                return None;
+            }
+            ProgressEvent::Started(operation) => {
+                self.active = None;
+                self.take_step(operation.into())
+            }
+            ProgressEvent::Progress {
+                operation, size, ..
+            } => {
+                let mut step = self.take_step(operation.into());
+                step.current = step.current.saturating_add(size);
+                step
+            }
+            ProgressEvent::Finished(operation) => {
+                let mut step = self.take_step(operation.into());
+                if let Some(total) = step.total {
+                    step.current = total;
+                }
+                return Some(FlashEvent::Progress(step));
+            }
+            ProgressEvent::Failed(operation) => {
+                return (!dry_run).then(|| {
+                    FlashEvent::Log(format!(
+                        "{}操作报告失败。",
+                        FlashOperation::from(operation).label()
+                    ))
+                });
+            }
+            ProgressEvent::DiagnosticMessage { message } => {
+                return Some(FlashEvent::Log(format!("Flash 算法：{message}")));
+            }
+        };
+        self.active = Some(update.clone());
+        Some(FlashEvent::Progress(update))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FlashOutcome {
     pub target: String,
     pub file: PathBuf,
     pub file_size: u64,
+    pub image_count: usize,
     pub verified: bool,
     pub chip_erase: bool,
     pub reset_after_flash: bool,
@@ -193,6 +296,106 @@ pub struct TargetInfo {
     pub target: String,
     pub architecture: String,
     pub cores: String,
+}
+
+/// A memory region as reported by the connected chip.
+#[derive(Clone, Debug)]
+pub struct ChipMemoryRegion {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ChipMemoryRegion {
+    pub fn size(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// One core of the connected chip and its current run state.
+#[derive(Clone, Debug)]
+pub struct ChipCore {
+    pub name: String,
+    pub core_type: String,
+    pub status: String,
+}
+
+/// Read-only description of the chip behind the selected debug probe.
+#[derive(Clone, Debug)]
+pub struct ChipInfo {
+    pub target: String,
+    pub architecture: String,
+    pub cores: Vec<ChipCore>,
+    pub flash: Vec<ChipMemoryRegion>,
+    pub ram: Vec<ChipMemoryRegion>,
+    pub device_id: Option<u16>,
+    pub revision_id: Option<u16>,
+    pub unique_id: Option<String>,
+    pub voltage: Option<f32>,
+    pub probe_name: String,
+    pub probe_serial: Option<String>,
+    pub elapsed: Duration,
+}
+
+impl ChipInfo {
+    pub fn flash_bytes(&self) -> u64 {
+        self.flash.iter().map(ChipMemoryRegion::size).sum()
+    }
+
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram.iter().map(ChipMemoryRegion::size).sum()
+    }
+
+    pub fn flash_summary(&self) -> String {
+        region_summary(&self.flash, self.flash_bytes())
+    }
+
+    pub fn ram_summary(&self) -> String {
+        region_summary(&self.ram, self.ram_bytes())
+    }
+
+    pub fn core_summary(&self) -> String {
+        self.cores
+            .iter()
+            .map(|core| format!("{} · {} · {}", core.name, core.core_type, core.status))
+            .collect::<Vec<_>>()
+            .join("；")
+    }
+}
+
+fn region_summary(regions: &[ChipMemoryRegion], total: u64) -> String {
+    let Some(first) = regions.first() else {
+        return "未定义".to_string();
+    };
+    let start = regions
+        .iter()
+        .map(|region| region.start)
+        .min()
+        .unwrap_or(first.start);
+    let end = regions
+        .iter()
+        .map(|region| region.end)
+        .max()
+        .unwrap_or(first.end);
+    if regions.len() == 1 {
+        format!("{} · {start:#010X}–{end:#010X}", format_bytes(total))
+    } else {
+        format!(
+            "{}（{} 个区域）· {start:#010X}–{end:#010X}",
+            format_bytes(total),
+            regions.len()
+        )
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -269,15 +472,210 @@ fn attach(probe: Probe, target: &str) -> Result<probe_rs::Session, String> {
 /// Attach to a target without flashing anything. This is used by the hardware
 /// self-check and is safe with respect to the firmware currently on the chip.
 pub fn identify_target(key: &ProbeKey, target: &str) -> Result<TargetInfo, String> {
-    let target = resolve_target(target)?;
-    let probe = open_selected_probe(key)?;
-    let session = attach(probe, &target)?;
-
+    let info = read_chip_info(key, target)?;
+    let cores = info.core_summary();
     Ok(TargetInfo {
-        target: session.target().name.clone(),
-        architecture: format!("{:?}", session.architecture()),
-        cores: format!("{:?}", session.list_cores()),
+        target: info.target,
+        architecture: info.architecture,
+        cores,
     })
+}
+
+/// Connect to the selected target read-only and collect chip information.
+///
+/// The debug session is released before returning, so a later download is not
+/// blocked and the target firmware is left untouched.
+pub fn read_chip_info(key: &ProbeKey, target: &str) -> Result<ChipInfo, String> {
+    let started = Instant::now();
+    let target_name = resolve_target(target)?;
+
+    let mut probe = open_selected_probe(key)?;
+    let probe_name = probe.get_name();
+    let voltage = probe.get_target_voltage().ok().flatten();
+
+    let mut session = attach(probe, &target_name)?;
+    let attached_target = session.target().name.clone();
+    let architecture = architecture_label(session.target().architecture());
+    let core_types: Vec<(String, CoreType)> = session
+        .target()
+        .cores
+        .iter()
+        .map(|core| (core.name.clone(), core.core_type))
+        .collect();
+    let flash = nvm_regions(&session);
+    let ram = ram_regions(&session);
+
+    let mut cores = Vec::with_capacity(core_types.len());
+    for (index, (name, core_type)) in core_types.into_iter().enumerate() {
+        let status = session
+            .core(index)
+            .ok()
+            .and_then(|mut core| core.status().ok())
+            .map_or_else(
+                || "未知".to_string(),
+                |status| core_status_label(&status).to_string(),
+            );
+        cores.push(ChipCore {
+            name,
+            core_type: core_type_label(core_type).to_string(),
+            status,
+        });
+    }
+
+    let (device_id, revision_id, unique_id) = stm32_identity(&mut session, &attached_target);
+
+    Ok(ChipInfo {
+        target: attached_target,
+        architecture,
+        cores,
+        flash,
+        ram,
+        device_id,
+        revision_id,
+        unique_id,
+        voltage,
+        probe_name,
+        probe_serial: key.serial_number.clone(),
+        elapsed: started.elapsed(),
+    })
+}
+
+fn architecture_label(architecture: Architecture) -> String {
+    match architecture {
+        Architecture::Arm => "ARM".to_string(),
+        Architecture::Riscv => "RISC-V".to_string(),
+        Architecture::Xtensa => "Xtensa".to_string(),
+    }
+}
+
+fn core_status_label(status: &CoreStatus) -> &'static str {
+    match status {
+        CoreStatus::Running => "运行中",
+        CoreStatus::Halted(_) => "已暂停",
+        CoreStatus::LockedUp => "锁定",
+        CoreStatus::Sleeping => "休眠",
+        CoreStatus::Unknown => "未知",
+    }
+}
+
+fn core_type_label(core_type: CoreType) -> &'static str {
+    match core_type {
+        CoreType::Armv6m => "ARMv6-M",
+        CoreType::Armv7a => "ARMv7-A",
+        CoreType::Armv7r => "ARMv7-R",
+        CoreType::Armv7m => "ARMv7-M",
+        CoreType::Armv7em => "ARMv7E-M",
+        CoreType::Armv8a => "ARMv8-A",
+        CoreType::Armv8m => "ARMv8-M",
+        CoreType::Riscv => "RISC-V 32",
+        CoreType::Riscv64 => "RISC-V 64",
+        CoreType::Xtensa => "Xtensa",
+    }
+}
+
+fn nvm_regions(session: &Session) -> Vec<ChipMemoryRegion> {
+    session
+        .target()
+        .memory_map
+        .iter()
+        .filter_map(|region| {
+            let region = region.as_nvm_region()?;
+            if region.is_alias {
+                return None;
+            }
+            Some(ChipMemoryRegion {
+                name: region.name.clone().unwrap_or_else(|| "Flash".to_string()),
+                start: region.range.start,
+                end: region.range.end,
+            })
+        })
+        .collect()
+}
+
+fn ram_regions(session: &Session) -> Vec<ChipMemoryRegion> {
+    session
+        .target()
+        .memory_map
+        .iter()
+        .filter_map(|region| {
+            let region = region.as_ram_region()?;
+            if region.is_alias {
+                return None;
+            }
+            Some(ChipMemoryRegion {
+                name: region.name.clone().unwrap_or_else(|| "RAM".to_string()),
+                start: region.range.start,
+                end: region.range.end,
+            })
+        })
+        .collect()
+}
+
+/// Registers used to read the STM32 identity words. The addresses differ per
+/// family, so only families with known, stable addresses are listed.
+#[derive(Clone, Copy)]
+struct Stm32RegisterMap {
+    dbgmcu_idcode: u64,
+    unique_id: u64,
+}
+
+fn stm32_register_map(target_name: &str) -> Option<Stm32RegisterMap> {
+    let family = target_name.strip_prefix("STM32")?.get(..2)?;
+    let (dbgmcu_idcode, unique_id) = match family {
+        "F0" => (0x4001_5800, 0x1FFF_F7AC),
+        "F1" => (0xE004_2000, 0x1FFF_F7E8),
+        "F2" => (0xE004_2000, 0x1FFF_7A10),
+        "F3" => (0xE004_2000, 0x1FFF_F7AC),
+        "F4" => (0xE004_2000, 0x1FFF_7A10),
+        "F7" => (0xE004_2000, 0x1FF0_F420),
+        "G0" => (0x4001_5800, 0x1FFF_7590),
+        "G4" => (0xE004_2000, 0x1FFF_7590),
+        "H7" => {
+            if target_name.starts_with("STM32H7S") || target_name.starts_with("STM32H7R") {
+                return None;
+            }
+            (0x5C00_1000, 0x1FF1_E800)
+        }
+        "L0" => (0x4001_5800, 0x1FF8_0050),
+        "L1" => (0xE004_2000, 0x1FF8_0050),
+        "L4" => (0xE004_2000, 0x1FFF_7590),
+        "WB" => (0xE004_2000, 0x1FFF_7590),
+        "WL" => (0xE004_2000, 0x1FFF_7590),
+        _ => return None,
+    };
+    Some(Stm32RegisterMap {
+        dbgmcu_idcode,
+        unique_id,
+    })
+}
+
+/// Read the STM32 device/revision ID and 96-bit unique ID. Every read is
+/// optional: an unsupported or secured part simply reports no extra identity.
+fn stm32_identity(
+    session: &mut Session,
+    target_name: &str,
+) -> (Option<u16>, Option<u16>, Option<String>) {
+    let Some(registers) = stm32_register_map(target_name) else {
+        return (None, None, None);
+    };
+    let Ok(mut core) = session.core(0) else {
+        return (None, None, None);
+    };
+
+    let idcode = core.read_word_32(registers.dbgmcu_idcode).ok();
+    let device_id = idcode.map(|code| (code & 0x0FFF) as u16);
+    let revision_id = idcode.map(|code| ((code >> 16) & 0xFFFF) as u16);
+    let unique_id = read_unique_id(&mut core, registers.unique_id);
+
+    (device_id, revision_id, unique_id)
+}
+
+fn read_unique_id(core: &mut Core<'_>, base: u64) -> Option<String> {
+    let mut words = [0_u32; 3];
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = core.read_word_32(base + index as u64 * 4).ok()?;
+    }
+    Some(format!("{:08X}{:08X}{:08X}", words[0], words[1], words[2]))
 }
 
 pub fn all_target_names() -> Vec<String> {
@@ -474,9 +872,12 @@ pub fn flash_hex(
     )));
     emit(FlashEvent::Log(format!("目标芯片：{target}")));
 
+    emit(FlashEvent::Progress(FlashProgressUpdate::waiting(
+        FlashOperation::Connect,
+    )));
     let probe = open_selected_probe(&request.probe)?;
     emit(FlashEvent::Log(format!(
-        "已打开 DAP-Link（{:04X}:{:04X}）",
+        "已打开调试器（{:04X}:{:04X}）",
         request.probe.vendor_id, request.probe.product_id
     )));
 
@@ -522,93 +923,16 @@ pub fn flash_hex(
     }));
 
     let download_result = {
+        let mut progress = ProbeProgress::default();
         let mut options = DownloadOptions::default();
         options.verify = request.verify && !dry_run;
         options.do_chip_erase = request.chip_erase;
         options.keep_unwritten_bytes = false;
         options.dry_run = dry_run;
 
-        let mut active_operation: Option<FlashOperation> = None;
-        let mut current = 0_u64;
-        let mut total = None;
-
-        options.progress = FlashProgress::new(|event| match event {
-            probe_rs::flashing::ProgressEvent::FlashLayoutReady { flash_layout } => {
-                let sectors: usize = flash_layout
-                    .iter()
-                    .map(|layout| layout.sectors().len())
-                    .sum();
-                let pages: usize = flash_layout.iter().map(|layout| layout.pages().len()).sum();
-                emit(FlashEvent::Log(format!(
-                    "固件布局已就绪：{sectors} 个扇区，{pages} 个页"
-                )));
-            }
-            probe_rs::flashing::ProgressEvent::AddProgressBar {
-                operation,
-                total: operation_total,
-            } => {
-                active_operation = Some(operation.into());
-                current = 0;
-                total = operation_total;
-                if let Some(operation) = active_operation {
-                    emit(FlashEvent::Progress(FlashProgressUpdate {
-                        operation,
-                        current,
-                        total,
-                    }));
-                }
-            }
-            probe_rs::flashing::ProgressEvent::Started(operation) => {
-                active_operation = Some(operation.into());
-                current = 0;
-                if let Some(operation) = active_operation {
-                    emit(FlashEvent::Progress(FlashProgressUpdate {
-                        operation,
-                        current,
-                        total,
-                    }));
-                }
-            }
-            probe_rs::flashing::ProgressEvent::Progress {
-                operation,
-                size,
-                time: _,
-            } => {
-                let operation: FlashOperation = operation.into();
-                if active_operation != Some(operation) {
-                    active_operation = Some(operation);
-                    current = 0;
-                    total = None;
-                }
-                current = current.saturating_add(size);
-                emit(FlashEvent::Progress(FlashProgressUpdate {
-                    operation,
-                    current,
-                    total,
-                }));
-            }
-            probe_rs::flashing::ProgressEvent::Finished(operation) => {
-                let operation: FlashOperation = operation.into();
-                active_operation = Some(operation);
-                if let Some(total) = total {
-                    current = total;
-                }
-                emit(FlashEvent::Progress(FlashProgressUpdate {
-                    operation,
-                    current,
-                    total,
-                }));
-            }
-            probe_rs::flashing::ProgressEvent::Failed(operation) => {
-                if !dry_run {
-                    emit(FlashEvent::Log(format!(
-                        "{}操作报告失败。",
-                        FlashOperation::from(operation).label()
-                    )));
-                }
-            }
-            probe_rs::flashing::ProgressEvent::DiagnosticMessage { message } => {
-                emit(FlashEvent::Log(format!("Flash 算法：{message}")));
+        options.progress = FlashProgress::new(|event| {
+            if let Some(event) = progress.event(event, dry_run) {
+                emit(event);
             }
         });
 
@@ -623,16 +947,24 @@ pub fn flash_hex(
 
     let verified = request.verify && !dry_run;
     let mut reset_after_flash = false;
+    let write_status = if verified {
+        "固件写入并校验完成"
+    } else {
+        "固件写入完成（未启用校验）"
+    };
 
     if request.reset_after_flash && !dry_run {
+        emit(FlashEvent::Progress(FlashProgressUpdate::waiting(
+            FlashOperation::Reset,
+        )));
         emit(FlashEvent::Log(
             "下载完成，正在复位目标并开始运行……".to_string(),
         ));
         let mut core = session
             .core(0)
-            .map_err(|error| format!("固件已写入并校验，但无法访问目标核心：{error}"))?;
+            .map_err(|error| format!("{write_status}，但无法访问目标核心：{error}"))?;
         core.reset().map_err(|error| {
-            format!("固件已写入并校验，但复位运行失败：{error}\n目标可能仍处于暂停状态。")
+            format!("{write_status}，但复位运行失败：{error}\n目标可能仍处于暂停状态。")
         })?;
         reset_after_flash = true;
     }
@@ -640,17 +972,16 @@ pub fn flash_hex(
     emit(FlashEvent::Log(if dry_run {
         "DRY RUN 完成，未修改目标 Flash。".to_string()
     } else if reset_after_flash {
-        "固件写入并校验完成，目标已复位运行。".to_string()
-    } else if verified {
-        "固件写入并校验完成，目标保持暂停。".to_string()
+        format!("{write_status}，目标已复位运行。")
     } else {
-        "固件写入完成（未启用校验），目标保持暂停。".to_string()
+        format!("{write_status}，目标保持暂停。")
     }));
 
     Ok(FlashOutcome {
         target: attached_target,
         file: request.hex_path.clone(),
         file_size,
+        image_count: 1,
         verified,
         chip_erase: request.chip_erase,
         reset_after_flash,
@@ -682,16 +1013,15 @@ pub fn erase_chip(
     emit(FlashEvent::Log(
         "开始整片擦除，仅擦除、不下载固件……".to_string(),
     ));
-    emit(FlashEvent::Progress(FlashProgressUpdate {
-        operation: FlashOperation::Erase,
-        current: 0,
-        total: None,
-    }));
+    emit(FlashEvent::Progress(FlashProgressUpdate::waiting(
+        FlashOperation::Erase,
+    )));
 
     let erase_result = {
+        let mut stages = ProbeProgress::default();
         let mut progress = FlashProgress::new(|event| {
-            if let probe_rs::flashing::ProgressEvent::DiagnosticMessage { message } = event {
-                emit(FlashEvent::Log(format!("Flash 算法：{message}")));
+            if let Some(event) = stages.event(event, false) {
+                emit(event);
             }
         });
         erase_all(&mut session, &mut progress, false)
@@ -731,6 +1061,49 @@ impl fmt::Display for FlashOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_progress_uses_the_announced_size_of_each_started_step() {
+        use probe_rs::flashing::ProgressOperation::{Erase, Program, Verify};
+
+        let mut steps = ProbeProgress::default();
+        let plan = [
+            (Erase, None),
+            (Program, Some(8192)),
+            (Verify, Some(8192)),
+            (Program, Some(512)),
+            (Verify, Some(512)),
+        ];
+        for (operation, total) in plan {
+            assert!(
+                steps
+                    .event(ProgressEvent::AddProgressBar { operation, total }, false)
+                    .is_none()
+            );
+        }
+
+        let mut next = |event| match steps.event(event, false) {
+            Some(FlashEvent::Progress(update)) => update,
+            other => panic!("expected a progress update, got {other:?}"),
+        };
+        for (operation, total) in plan {
+            let start = next(ProgressEvent::Started(operation));
+            assert_eq!(start.operation, operation.into());
+            assert_eq!(start.current, 0);
+            assert_eq!(start.total, total);
+            for current in [128, 256] {
+                let update = next(ProgressEvent::Progress {
+                    operation,
+                    size: 128,
+                    time: Duration::ZERO,
+                });
+                assert_eq!(update.current, current);
+                assert_eq!(update.total, total);
+            }
+            let end = next(ProgressEvent::Finished(operation));
+            assert_eq!(end.display_percent(), total.map(|_| 100));
+        }
+    }
 
     #[test]
     fn suggestions_prefer_prefix_and_respect_limit() {
@@ -836,6 +1209,7 @@ mod tests {
             total: Some(100),
         };
         assert_eq!(update.percent(), 100.0);
+        assert_eq!(update.display_percent(), Some(100));
 
         let unknown_total = FlashProgressUpdate {
             operation: FlashOperation::Program,
@@ -843,5 +1217,65 @@ mod tests {
             total: None,
         };
         assert_eq!(unknown_total.percent(), 0.0);
+        assert_eq!(unknown_total.display_percent(), None);
+    }
+
+    #[test]
+    fn display_percentage_requires_a_known_total_and_a_real_last_unit() {
+        let mut update = FlashProgressUpdate::waiting(FlashOperation::Verify);
+        assert_eq!(update.display_percent(), None);
+        update.total = Some(0);
+        assert_eq!(update.display_percent(), None);
+        update.total = Some(1000);
+        update.current = 999;
+        assert_eq!(update.display_percent(), Some(99));
+        update.current = 1000;
+        assert_eq!(update.display_percent(), Some(100));
+    }
+
+    #[test]
+    fn stm32_register_map_covers_known_families_only() {
+        let h7 = stm32_register_map("STM32H743ZI").expect("H7 register map");
+        assert_eq!(h7.dbgmcu_idcode, 0x5C00_1000);
+        assert_eq!(h7.unique_id, 0x1FF1_E800);
+
+        let g4 = stm32_register_map("STM32G491RE").expect("G4 register map");
+        assert_eq!(g4.dbgmcu_idcode, 0xE004_2000);
+        assert_eq!(g4.unique_id, 0x1FFF_7590);
+
+        assert!(stm32_register_map("STM32H7S7").is_none());
+        assert!(stm32_register_map("nRF52840_xxAA").is_none());
+    }
+
+    #[test]
+    fn region_summary_reports_capacity_and_range() {
+        let single = vec![ChipMemoryRegion {
+            name: "FLASH".to_string(),
+            start: 0x0800_0000,
+            end: 0x0810_0000,
+        }];
+        assert_eq!(
+            region_summary(&single, 0x10_0000),
+            "1.00 MiB · 0x08000000–0x08100000"
+        );
+
+        let split = vec![
+            ChipMemoryRegion {
+                name: "BANK1".to_string(),
+                start: 0x0800_0000,
+                end: 0x0810_0000,
+            },
+            ChipMemoryRegion {
+                name: "BANK2".to_string(),
+                start: 0x0810_0000,
+                end: 0x0820_0000,
+            },
+        ];
+        assert_eq!(
+            region_summary(&split, 0x20_0000),
+            "2.00 MiB（2 个区域）· 0x08000000–0x08200000"
+        );
+
+        assert_eq!(region_summary(&[], 0), "未定义");
     }
 }

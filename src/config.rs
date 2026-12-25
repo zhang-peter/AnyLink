@@ -3,9 +3,73 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::ProbeKey;
+use crate::backend::esp::{EspElfFlashFrequency, EspElfFlashMode, EspPortKey};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EspImageConfig {
+    pub path: PathBuf,
+    pub offset: String,
+    pub label: Option<String>,
+    pub from_manifest: bool,
+}
+
+impl Default for EspImageConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            offset: String::new(),
+            label: None,
+            from_manifest: false,
+        }
+    }
+}
+
+/// USB flashing settings are independent of debug-probe firmware and reset settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EspConfig {
+    pub last_port: Option<String>,
+    pub last_port_key: Option<EspPortKey>,
+    pub last_bin: Option<PathBuf>,
+    pub last_bin_dir: Option<PathBuf>,
+    pub offset: String,
+    pub last_valid_offset: Option<u32>,
+    pub images: Vec<EspImageConfig>,
+    pub flasher_args: Option<PathBuf>,
+    pub elf_flash_mode: EspElfFlashMode,
+    pub elf_flash_frequency: EspElfFlashFrequency,
+    pub verify: bool,
+    pub chip_erase: bool,
+    pub reset_after_flash: bool,
+}
+
+impl Default for EspConfig {
+    fn default() -> Self {
+        Self {
+            last_port: None,
+            last_port_key: None,
+            last_bin: None,
+            last_bin_dir: None,
+            offset: String::new(),
+            last_valid_offset: None,
+            images: Vec::new(),
+            flasher_args: None,
+            elf_flash_mode: EspElfFlashMode::default(),
+            elf_flash_frequency: EspElfFlashFrequency::default(),
+            verify: true,
+            chip_erase: false,
+            reset_after_flash: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub esp_usb: bool,
+    #[serde(default)]
+    pub esp: EspConfig,
     #[serde(default)]
     pub last_probe: Option<ProbeKey>,
     #[serde(default)]
@@ -25,6 +89,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            esp_usb: false,
+            esp: EspConfig::default(),
             last_probe: None,
             last_target: String::new(),
             last_hex: None,
@@ -109,6 +175,11 @@ mod tests {
         let config = load_config_from(&path);
         assert!(config.reset_after_flash);
         assert_eq!(config.last_target, "STM32G491RE");
+        assert!(!config.esp_usb);
+        assert_eq!(config.esp, EspConfig::default());
+        assert!(config.esp.verify);
+        assert!(!config.esp.chip_erase);
+        assert!(!config.esp.reset_after_flash);
         let _ = std::fs::remove_file(path);
     }
 
@@ -117,6 +188,32 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("anylink-config-test-{}.json", std::process::id()));
         let config = AppConfig {
+            esp_usb: true,
+            esp: EspConfig {
+                last_port: Some("COM7".to_string()),
+                last_port_key: Some(EspPortKey {
+                    vid: 0x303A,
+                    pid: 0x0020,
+                    serial_number: Some("SERIAL".to_string()),
+                    interface: Some(0),
+                }),
+                last_bin: Some(PathBuf::from("C:/firmware/merged.bin")),
+                last_bin_dir: Some(PathBuf::from("C:/firmware")),
+                offset: "0x0".to_string(),
+                last_valid_offset: Some(0),
+                images: vec![EspImageConfig {
+                    path: PathBuf::from("C:/firmware/merged.bin"),
+                    offset: "0x0".to_string(),
+                    label: Some("merged".to_string()),
+                    from_manifest: true,
+                }],
+                flasher_args: Some(PathBuf::from("C:/firmware/flasher_args.json")),
+                elf_flash_mode: EspElfFlashMode::Qio,
+                elf_flash_frequency: EspElfFlashFrequency::Mhz80,
+                verify: true,
+                chip_erase: false,
+                reset_after_flash: false,
+            },
             last_probe: Some(ProbeKey {
                 vendor_id: 0x0d28,
                 product_id: 0x0204,
@@ -134,5 +231,24 @@ mod tests {
         save_config_to(&path, &config).expect("write config");
         assert_eq!(load_config_from(&path), config);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn partial_esp_config_keeps_safe_defaults() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"esp_usb":true,"esp":{"last_port":"COM9"}}"#)
+                .expect("read partial ESP config");
+        assert_eq!(config.esp.last_port.as_deref(), Some("COM9"));
+        assert!(config.esp.offset.is_empty());
+        assert!(config.esp.last_port_key.is_none());
+        assert!(config.esp.last_valid_offset.is_none());
+        assert!(config.esp.images.is_empty());
+        assert!(config.esp.flasher_args.is_none());
+        assert_eq!(config.esp.elf_flash_mode, EspElfFlashMode::Dio);
+        assert_eq!(config.esp.elf_flash_frequency, EspElfFlashFrequency::Auto);
+        assert!(config.esp.verify);
+        assert!(!config.esp.chip_erase);
+        assert!(!config.esp.reset_after_flash);
+        assert!(config.reset_after_flash);
     }
 }
